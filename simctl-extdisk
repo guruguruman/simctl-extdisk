@@ -1,0 +1,325 @@
+#!/usr/bin/python3 -I
+"""Run device-scoped simctl commands on a registered external APFS volume."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+from uuid import UUID
+
+VERSION = "1.1.0"
+CONFIG = Path.home() / ".config/simctl-extdisk/config.json"
+BIN = Path.home() / ".local/bin/simctl-extdisk"
+XCRUN = "/usr/bin/xcrun"
+DEFAULT_RELATIVE = "dev/runtime/ios-simulators"
+
+# Deliberately exclude commands that modify shared runtimes or host settings.
+COMMANDS = frozenset("""
+    addmedia appinfo boot bootstatus clone create delete erase get_app_container
+    getenv help icloud_sync install install_app_data io keychain launch list
+    listapps location logverbose openurl pair pair_activate pbcopy pbpaste pbsync
+    privacy push rename shutdown spawn status_bar terminate ui uninstall unpair
+""".split())
+
+HELP = """simctl-extdisk - Manage simulator devices on an external APFS volume.
+  simctl-extdisk android --help        Android emulator commands
+  ./simctl-extdisk setup /Volumes/MyDisk [--relative dev/runtime/ios-simulators]
+  simctl-extdisk doctor                 Show the device directory and counts
+  simctl-extdisk list devices -j        List external devices as JSON
+  simctl-extdisk create "QA" "iPhone 17"
+  simctl-extdisk bootstatus <UDID> -b
+  simctl-extdisk help <command>         Show Xcode help
+
+For delete and erase, specify one external device UDID at a time.
+This tool manages device data. Manage runtimes in Xcode."""
+
+
+class Error(Exception):
+    pass
+
+
+def volume_info(target):
+    result = subprocess.run(
+        ["/usr/sbin/diskutil", "info", "-plist", str(target)],
+        capture_output=True, timeout=10,
+    )
+    if result.returncode:
+        raise Error("Cannot verify the external disk. Check that it is connected and mounted.")
+    info = plistlib.loads(result.stdout)
+    if (info.get("Internal") is not False or info.get("FilesystemType") != "apfs"
+            or not info.get("Writable") or not info.get("MountPoint")):
+        raise Error("Choose a writable external APFS volume.")
+    mount = Path(info["MountPoint"])
+    if not mount.is_absolute() or mount.resolve() != mount or not mount.is_mount():
+        raise Error("Cannot verify the mount point.")
+    return mount, str(UUID(info["VolumeUUID"])).upper()
+
+
+def device_directory(mount, relative, create=False):
+    if not isinstance(relative, str) or not relative or relative.startswith("/") or any(
+        p in ("", ".", "..") for p in relative.split("/")
+    ):
+        raise Error("Specify a device directory relative to the volume root.")
+    path = mount
+    dev = mount.stat().st_dev
+    for part in relative.split("/"):
+        path /= part
+        if path.is_symlink():
+            raise Error(f"The device path contains a symbolic link: {path}")
+        if create:
+            path.mkdir(mode=0o700, exist_ok=True)
+        if not path.is_dir() or path.stat().st_dev != dev:
+            raise Error(f"Directory missing or on a different volume: {path}")
+    if path.resolve() != path or not os.access(path, os.W_OK | os.X_OK):
+        raise Error(f"Check the directory path and write permissions: {path}")
+    for entry in path.iterdir():
+        if entry.is_symlink() or (entry.is_dir() and (entry / "data").is_symlink()):
+            raise Error(f"Check the symbolic link in the device set: {entry.name}")
+    return path
+
+
+def read_config(path=None):
+    path = CONFIG if path is None else path
+    if not path.is_file() or path.is_symlink():
+        if path.name == "android.json":
+            raise Error("Run simctl-extdisk android setup /Volumes/MyDisk first.")
+        raise Error("Run ./simctl-extdisk setup /Volumes/MyDisk from the project directory first.")
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or config.get("version") != 1:
+        raise Error("Invalid configuration file format.")
+    return config
+
+
+def atomic_write(path, data, mode):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        try:
+            os.fchmod(temp.fileno(), mode)
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.replace(temp.name, path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+
+
+def setup(args):
+    parser = argparse.ArgumentParser(prog="simctl-extdisk setup")
+    parser.add_argument("volume", type=Path)
+    parser.add_argument("--relative", default=DEFAULT_RELATIVE)
+    parser.add_argument("--adopt", action="store_true", help="Use an existing device set")
+    parser.add_argument("--replace", action="store_true", help="Back up and replace the installed command")
+    opts = parser.parse_args(args)
+    if not opts.volume.is_absolute() or opts.volume.is_symlink():
+        raise Error("Specify the absolute path to the external volume mount point.")
+    mount, volume_id = volume_info(opts.volume)
+    if mount != opts.volume:
+        raise Error(f"Use the volume mount point: {mount}")
+    if CONFIG.is_symlink() or BIN.is_symlink():
+        raise Error("The executable or configuration file is a symbolic link. Check its target.")
+    previous = read_config() if CONFIG.exists() else {}
+    if previous and (previous["volume_uuid"], previous["relative"]) != (volume_id, opts.relative):
+        raise Error("Another directory is registered. Back up and move config.json before switching.")
+    source = Path(__file__).read_bytes()
+    old = BIN.read_bytes() if BIN.exists() else None
+    managed = old is not None and hashlib.sha256(old).hexdigest() == previous.get("installed_sha256")
+    if old is not None and old != source and not managed and not opts.replace:
+        raise Error("Run setup with --replace to back up and replace the installed command.")
+    directory = device_directory(mount, opts.relative, create=True)
+    if not previous and any(directory.iterdir()) and not opts.adopt:
+        raise Error("Review the existing device data and use --adopt to keep it.")
+    if old is not None and old != source and not managed:
+        backup = CONFIG.parent / "previous-command"
+        backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with backup.open("xb") as f:
+            os.fchmod(f.fileno(), 0o700)
+            f.write(old)
+        print(f"Previous command backed up to {backup}")
+    if old != source:
+        atomic_write(BIN, source, 0o700)
+    config = {"version": 1, "volume_uuid": volume_id, "relative": opts.relative,
+              "installed_sha256": hashlib.sha256(source).hexdigest()}
+    if previous != config:
+        atomic_write(CONFIG, (json.dumps(config, indent=2) + "\n").encode(), 0o600)
+    print(f"{BIN} -> {directory}")
+    if str(BIN.parent) not in os.get_exec_path():
+        print('Add ~/.local/bin to PATH with export PATH="$HOME/.local/bin:$PATH"')
+
+
+def target(path=None):
+    config = read_config(path)
+    expected = str(UUID(config["volume_uuid"])).upper()
+    mount, current = volume_info(expected)
+    if current != expected:
+        raise Error("The volume UUID does not match the registered disk.")
+    return device_directory(mount, config["relative"])
+
+
+def validate(args):
+    if args[0] not in COMMANDS:
+        raise Error("Unsupported command. Run simctl-extdisk --help for usage.")
+    if any(s.split("=", 1)[0] in ("--set", "--profiles") for s in args[1:]):
+        raise Error("Options that override the device set are not allowed.")
+    if args[0] in ("erase", "delete"):
+        try:
+            valid = len(args) == 2 and str(UUID(args[1])) == args[1].lower()
+        except ValueError:
+            valid = False
+        if not valid:
+            raise Error("Specify exactly one external device UDID.")
+
+
+def inventory(prefix, folder):
+    result = subprocess.run([*prefix, "list", "devices", "-j"], stdout=subprocess.PIPE, timeout=30, check=True)
+    devices = {}
+    for group in json.loads(result.stdout)["devices"].values():
+        for device in group:
+            uid = str(UUID(device["udid"])).upper()
+            data = Path(device["dataPath"])
+            if data != folder / uid / "data" or data.resolve() != data or not data.is_dir():
+                raise Error(f"Device path does not match the registered directory: {uid}")
+            devices[uid] = device["state"]
+    return devices
+
+
+ANDROID_HELP = """simctl-extdisk android - Manage Android Virtual Devices on external APFS.
+  simctl-extdisk android setup /Volumes/MyDisk [--relative dev/runtime/android-avd] [--adopt]
+  simctl-extdisk android doctor
+  simctl-extdisk android list
+  simctl-extdisk android create NAME 'system-images;API;TAG;ABI'
+  simctl-extdisk android boot NAME [--headless]
+"""
+
+
+def android_setup(args):
+    parser = argparse.ArgumentParser(prog="simctl-extdisk android setup")
+    parser.add_argument("volume", type=Path)
+    parser.add_argument("--relative", default="dev/runtime/android-avd")
+    parser.add_argument("--adopt", action="store_true", help="Register an existing AVD directory")
+    opts = parser.parse_args(args)
+    mount, uid = volume_info(opts.volume)
+    if mount != opts.volume or opts.volume.is_symlink():
+        raise Error(f"Specify the external volume mount point: {mount}")
+    config = CONFIG.with_name("android.json")
+    registration = {"version": 1, "volume_uuid": uid, "relative": opts.relative}
+    if config.is_symlink():
+        raise Error("Android configuration cannot be a symbolic link.")
+    if config.exists() and read_config(config) != registration:
+        raise Error("Move android.json aside before switching AVD directories.")
+    folder = device_directory(mount, opts.relative, create=True)
+    if (folder / "device_set.plist").exists():
+        raise Error("Choose a directory separate from the iOS device set.")
+    if not config.exists() and any(folder.iterdir()) and not opts.adopt:
+        raise Error("Review existing AVDs and run again with --adopt.")
+    atomic_write(config, (json.dumps(registration, indent=2) + "\n").encode(), 0o600)
+    print(f"AVD directory: {folder}")
+
+
+def avd_path(folder, name):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
+        raise Error("Invalid AVD name.")
+    return folder / (name + ".ini")
+
+
+def check_avd(folder, name):
+    descriptor = avd_path(folder, name)
+    if not descriptor.is_file() or descriptor.is_symlink():
+        raise Error("Missing or linked AVD descriptor.")
+    paths = [line.partition("=")[2].strip() for line in descriptor.read_text().splitlines()
+             if line.partition("=")[0].strip() == "path"]
+    if len(paths) != 1 or not Path(paths[0]).is_absolute():
+        raise Error("Missing or ambiguous AVD path.")
+    data = Path(paths[0]).resolve()
+    config = data / "config.ini"
+    if (data.parent != folder or data.suffix != ".avd" or not config.is_file()
+            or config.is_symlink() or data.stat().st_dev != folder.stat().st_dev):
+        raise Error("AVD missing or outside the registered directory.")
+
+
+def android(args):
+    if not args or args[0] in ("-h", "--help"):
+        print(ANDROID_HELP)
+        return
+    if args[0] == "setup":
+        android_setup(args[1:])
+        return
+    folder = target(CONFIG.with_name("android.json"))
+    sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+               or Path.home() / "Library/Android/sdk").resolve()
+    emulator = sdk / "emulator/emulator"
+    manager = sdk / "cmdline-tools/latest/bin/avdmanager"
+    if args in (["doctor"], ["list"]):
+        if args == ["doctor"]:
+            print(f"AVD directory: {folder}\nSDK: {sdk}")
+            for tool in (emulator, manager):
+                print(f"{tool.name}: {'available' if os.access(tool, os.X_OK) else 'missing'}")
+        for ini in sorted(folder.glob("*.ini")):
+            try:
+                check_avd(folder, ini.stem)
+            except (Error, OSError, ValueError) as exc:
+                print(f"Skipped {ini.name}: {exc}", file=sys.stderr)
+            else:
+                print(ini.stem)
+        return
+    env = dict(os.environ, ANDROID_HOME=str(sdk), ANDROID_SDK_ROOT=str(sdk),
+               ANDROID_AVD_HOME=str(folder))
+    if args[0] == "create" and len(args) == 3:
+        _, name, package = args
+        descriptor = avd_path(folder, name)
+        data = folder / (name + ".avd")
+        if descriptor.exists() or data.exists():
+            raise Error("AVD already exists. Choose another name.")
+        if not re.fullmatch(r"system-images(;[a-zA-Z0-9_.-]+){3}", package):
+            raise Error("Specify an installed system image package ID.")
+        subprocess.run([str(manager), "create", "avd", "-n", name, "-k", package,
+                        "-p", str(data)], env=env, input=b"no\n", check=True)
+        check_avd(folder, name)
+        return
+    if args[0] == "boot" and len(args) >= 2 and args[2:] in ([], ["--headless"]):
+        check_avd(folder, args[1])
+        options = ["-no-window", "-no-audio"] if args[2:] else []
+        os.execve(emulator, [str(emulator), "-avd", args[1], *options], env)
+        return
+    raise Error("Run simctl-extdisk android --help for usage.")
+
+
+def main(args):
+    if args and args[0] == "android":
+        return android(args[1:])
+    if not args or args[0] in ("-h", "--help"):
+        print(HELP)
+        return
+    if args == ["--version"]:
+        print(VERSION)
+        return
+    if args[0] == "setup":
+        setup(args[1:])
+        return
+    if args != ["doctor"]:
+        validate(args)
+    folder = target()
+    prefix = [XCRUN, "simctl", "--set", str(folder)]
+    if args == ["doctor"]:
+        devices = inventory(prefix, folder)
+        print(f"Device directory: {folder}\nRegistered: {len(devices)} / Booted: {sum(s=='Booted' for s in devices.values())}")
+        return
+    if args[0] in ("delete", "erase"):
+        if args[1].upper() not in inventory(prefix, folder):
+            raise Error("The specified UDID is missing from the external device set.")
+    os.execv(XCRUN, [*prefix, *args])
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (Error, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, plistlib.InvalidFileException) as error:
+        print(f"simctl-extdisk: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.env*
+.config/
+.local/
+config.json
+android.json
+local.properties
+*.ini
+*.avd/
+*.img
+*.qcow2
+device_set.plist
+/dev/runtime/
